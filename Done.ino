@@ -5,8 +5,8 @@
 
 Preferences prefs;
 
-const char* WIFI_SSID = "YOUR_WIFI_NAME";
-const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+const char* WIFI_SSID = "FLEMING_2";
+const char* WIFI_PASSWORD = "90130762";
 const long GMT_OFFSET_SEC = 0;
 const int DAYLIGHT_OFFSET_SEC = 0;
 
@@ -32,6 +32,22 @@ String makeDateKey(const m5::rtc_date_t& date) {
     char buf[16];
     snprintf(buf, sizeof(buf), "%04d-%02d-%02d", date.year, date.month, date.date);
     return String(buf);
+}
+
+const char* getWeekdayShort(const m5::rtc_date_t& date) {
+    static const char* kWeekdays[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+
+    struct tm t = {};
+    t.tm_year = date.year - 1900;
+    t.tm_mon = date.month - 1;
+    t.tm_mday = date.date;
+    t.tm_hour = 12;
+    mktime(&t);
+
+    if (t.tm_wday < 0 || t.tm_wday > 6) {
+        return "???";
+    }
+    return kWeekdays[t.tm_wday];
 }
 
 bool parseDateKey(const String& key, m5::rtc_date_t* date) {
@@ -239,7 +255,7 @@ void drawUI() {
     lcd->setCursor(10, 10);
 
     char buf[32];
-    snprintf(buf, sizeof(buf), "%04d-%02d-%02d", shownDate.year, shownDate.month, shownDate.date);
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d %s", shownDate.year, shownDate.month, shownDate.date, getWeekdayShort(shownDate));
     lcd->print(buf);
 
     lcd->setTextSize(1);
