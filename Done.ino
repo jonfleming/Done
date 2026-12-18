@@ -1,14 +1,21 @@
 #include <M5Unified.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <DNSServer.h>
+#include <WebServer.h>
+#include <esp_system.h>
 #include <time.h>
 
 Preferences prefs;
 
-const char* WIFI_SSID = "FLEMING_2";
-const char* WIFI_PASSWORD = "90130762";
-const long GMT_OFFSET_SEC = 0;
-const int DAYLIGHT_OFFSET_SEC = 0;
+const char* TIME_ZONE = "PST8PDT,M3.2.0,M11.1.0";
+const char* CONFIG_AP_SSID = "M5StickC-Setup";
+String wifiSsid;
+String wifiPassword;
+bool configPortalActive = false;
+bool portalSyncSucceeded = false;
+DNSServer dnsServer;
+WebServer configServer(80);
 
 static const int HISTORY_DAYS = 7;
 bool history[HISTORY_DAYS] = {false};   // [0] = today, [1] = yesterday, ...
@@ -181,14 +188,14 @@ void loadHistory() {
 bool syncRtcFromWiFi() {
     Serial.println("[WIFI] Starting RTC sync over Wi-Fi...");
 
-    if (strcmp(WIFI_SSID, "YOUR_WIFI_NAME") == 0 || strlen(WIFI_SSID) == 0) {
-        Serial.println("[WIFI] SSID not configured. Skipping Wi-Fi time sync.");
+    if (wifiSsid.length() == 0) {
+        Serial.println("[WIFI] No saved SSID. Skipping Wi-Fi time sync.");
         return false;
     }
 
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    Serial.printf("[WIFI] Connecting to SSID: %s\n", WIFI_SSID);
+    WiFi.mode(configPortalActive ? WIFI_AP_STA : WIFI_STA);
+    WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
+    Serial.printf("[WIFI] Connecting to saved network: %s\n", wifiSsid.c_str());
 
     unsigned long start = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
@@ -199,13 +206,13 @@ bool syncRtcFromWiFi() {
 
     if (WiFi.status() != WL_CONNECTED) {
         Serial.printf("[WIFI] Connection failed. Status=%d\n", WiFi.status());
-        WiFi.disconnect(true, true);
-        WiFi.mode(WIFI_OFF);
+        WiFi.disconnect(false, false);
+        WiFi.mode(configPortalActive ? WIFI_AP : WIFI_OFF);
         return false;
     }
 
     Serial.printf("[WIFI] Connected. IP=%s\n", WiFi.localIP().toString().c_str());
-    configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, "pool.ntp.org", "time.nist.gov");
+    configTzTime(TIME_ZONE, "pool.ntp.org", "time.nist.gov");
 
     struct tm timeinfo;
     bool ok = getLocalTime(&timeinfo, 10000);
@@ -230,10 +237,108 @@ bool syncRtcFromWiFi() {
         Serial.println("[WIFI] NTP request failed. RTC was not updated.");
     }
 
-    WiFi.disconnect(true, true);
-    WiFi.mode(WIFI_OFF);
+    WiFi.disconnect(false, false);
+    WiFi.mode(configPortalActive ? WIFI_AP : WIFI_OFF);
     Serial.println("[WIFI] Wi-Fi disconnected.");
     return ok;
+}
+
+void sendConfigPage(const String& message = "") {
+    String page =
+        "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>M5StickC Wi-Fi setup</title><style>"
+        "body{font:16px sans-serif;max-width:420px;margin:2em auto;padding:0 1em}"
+        "input,button{box-sizing:border-box;font:inherit;width:100%;padding:.7em;margin:.4em 0}"
+        "button{background:#1769aa;color:white;border:0}</style></head><body>"
+        "<h1>Wi-Fi setup</h1><p>Enter the network used to get the current date and time.</p>";
+    if (message.length() > 0) {
+        page += "<p>" + message + "</p>";
+    }
+    page +=
+        "<form method='post' action='/save'>"
+        "<label>Network name (SSID)<input name='ssid' maxlength='32' required></label>"
+        "<label>Wi-Fi password<input name='password' type='password' maxlength='63' "
+        "autocomplete='new-password'></label>"
+        "<button type='submit'>Save and test connection</button></form>"
+        "<p>Leave the password empty for an open network.</p></body></html>";
+    configServer.send(200, "text/html", page);
+}
+
+void handleConfigSave() {
+    String newSsid = configServer.arg("ssid");
+    String newPassword = configServer.arg("password");
+
+    if (newSsid.length() == 0 || newSsid.length() > 32 ||
+        newPassword.length() > 63 ||
+        (newPassword.length() > 0 && newPassword.length() < 8)) {
+        sendConfigPage("Invalid network name or password length. WPA passwords must be 8-63 characters.");
+        return;
+    }
+
+    wifiSsid = newSsid;
+    wifiPassword = newPassword;
+    prefs.putString("wifiSsid", wifiSsid);
+    prefs.putString("wifiPassword", wifiPassword);
+    Serial.println("[WIFI] Saved Wi-Fi settings. Testing connection and NTP...");
+
+    if (syncRtcFromWiFi()) {
+        portalSyncSucceeded = true;
+        sendConfigPage("Connected and time synchronized. You can close this page.");
+    } else {
+        sendConfigPage("Could not connect or synchronize time. Check the credentials and try again.");
+    }
+}
+
+bool runConfigPortal() {
+    char apPassword[8 + 1];
+    snprintf(apPassword, sizeof(apPassword), "90130762");
+
+    configPortalActive = true;
+    portalSyncSucceeded = false;
+    WiFi.mode(WIFI_AP);
+    if (!WiFi.softAP(CONFIG_AP_SSID, apPassword)) {
+        Serial.println("[PORTAL] Failed to start setup access point.");
+        configPortalActive = false;
+        WiFi.mode(WIFI_OFF);
+        return false;
+    }
+
+    IPAddress portalIp = WiFi.softAPIP();
+    dnsServer.start(53, "*", portalIp);
+    configServer.on("/", HTTP_GET, []() { sendConfigPage(); });
+    configServer.on("/save", HTTP_POST, handleConfigSave);
+    configServer.onNotFound([]() {
+        configServer.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
+        configServer.send(302, "text/plain", "");
+    });
+    configServer.begin();
+
+    Serial.printf("[PORTAL] Setup AP started: %s, address %s\n",
+                  CONFIG_AP_SSID, portalIp.toString().c_str());
+    M5.Display.fillScreen(TFT_BLACK);
+    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+    M5.Display.setTextSize(1);
+    M5.Display.setCursor(5, 8);
+    M5.Display.println("Wi-Fi setup");
+    M5.Display.println("Connect to:");
+    M5.Display.println(CONFIG_AP_SSID);
+    M5.Display.printf("Password: %s\n", apPassword);
+    M5.Display.printf("Open %s\n", portalIp.toString().c_str());
+    M5.Display.println("to configure Wi-Fi");
+
+    while (!portalSyncSucceeded) {
+        dnsServer.processNextRequest();
+        configServer.handleClient();
+        delay(2);
+    }
+
+    configServer.stop();
+    dnsServer.stop();
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_OFF);
+    configPortalActive = false;
+    Serial.println("[PORTAL] Setup portal closed.");
+    return true;
 }
 
 void drawUI() {
@@ -284,6 +389,8 @@ void setup() {
     M5.Rtc.begin();
     Serial.begin(115200);
     delay(300);
+    M5.update();
+    bool forceConfigPortal = M5.BtnB.isPressed();
 
     Serial.println();
     Serial.println("[BOOT] Device starting...");
@@ -292,7 +399,13 @@ void setup() {
     printRtcDate("RTC before Wi-Fi sync", bootDate);
 
     prefs.begin("ui-state", false);
-    syncRtcFromWiFi();
+    wifiSsid = prefs.getString("wifiSsid", "");
+    wifiPassword = prefs.getString("wifiPassword", "");
+    if (forceConfigPortal || !syncRtcFromWiFi()) {
+        if (!runConfigPortal()) {
+            Serial.println("[PORTAL] Setup portal unavailable. Continuing with the current RTC value.");
+        }
+    }
 
     M5.Rtc.getDate(&bootDate);
     printRtcDate("RTC after Wi-Fi sync", bootDate);
